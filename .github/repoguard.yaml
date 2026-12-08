@@ -1,0 +1,5 @@
+# RepoGuard waivers — see https://github.com/comet-ml/repo-guard#waiving-a-check
+waivers:
+  - check: published-artifacts-clean
+    reason: "Example experiment keys in the cli/copy.py help text of published releases, not credentials"
+    findings: [sha256:1090ffadbb94, sha256:3142f27ed1df, sha256:daf4f1897dee]
