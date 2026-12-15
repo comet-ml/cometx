@@ -57,6 +57,12 @@ WORKSPACES_HEADER = [
     # (no --mpm) or could not be determined for that workspace.
     "mpm_enabled",
     "num_monitored_models",
+    # Opik spans logged in the workspace during the chargeback's report month,
+    # and the part logged with service accounts (OPIK-9297), appended per the
+    # stable-column-order rule. Empty when the server predates per-workspace
+    # spans, which is not the same as zero.
+    "opik_span_count",
+    "opik_service_account_span_count",
 ]
 
 ORG_KPIS_HEADER = [
@@ -202,6 +208,8 @@ def build_workspaces_rows(ws_records, report_date):
             _num_or_empty(w.data_mb),
             "" if w.mpm_enabled is None else int(w.mpm_enabled),
             _num_or_empty(w.num_monitored_models),
+            _num_or_empty(w.opik_span_count),
+            _num_or_empty(w.opik_service_account_span_count),
         ]
         for w in ws_records
     ]
@@ -248,6 +256,7 @@ def collect_org_kpis(
     scope=None,
     excluded_personal_count=0,
     mpm_member_lookup=None,
+    opik_span_period=None,
 ):
     """Flatten the report's org-level numbers into (name, value, unit) triples.
 
@@ -371,6 +380,26 @@ def collect_org_kpis(
     if requested:
         kpis.append(("mpm_member_lookup", None, "label", mpm_member_lookup))
 
+    # Opik spans for the chargeback's report month (OPIK-9297), only when the
+    # server reports per-workspace spans. The dates say which days the count
+    # covers, so a zero can be told apart from "no data yet".
+    if org["opik_spans"] is not None:
+        kpis.append(("opik_spans", org["opik_spans"], "count"))
+        period = opik_span_period or {}
+        if period.get("data_available_from"):
+            kpis.append(
+                (
+                    "opik_span_data_available_from",
+                    None,
+                    "label",
+                    period["data_available_from"],
+                )
+            )
+        if period.get("counts_through"):
+            kpis.append(
+                ("opik_span_counts_through", None, "label", period["counts_through"])
+            )
+
     if split is not None:
         for bucket in ("personal", "service"):
             totals = split.get(bucket) or {}
@@ -384,6 +413,9 @@ def collect_org_kpis(
         # crawler type the whole column as `string`, and every SUM/AVG in
         # QuickSight then needs a cast.
         kpis.append(("service_account_source", None, "label", split.get("source")))
+        # Whether the *_spans split above covers the report month (from the
+        # per-workspace counts) or all time (from the per-user totals).
+        kpis.append(("spans_scope", None, "label", split.get("spans_scope")))
 
     # Normalize to 4-tuples: most metrics carry no text, so they are appended
     # above as 3-tuples and padded here.

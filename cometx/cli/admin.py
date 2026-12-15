@@ -19,15 +19,22 @@ Commands:
         Generate a chargeback report from the Comet server.
 
         Usage:
-            cometx admin chargeback-report [YEAR-MONTH]
+            cometx admin chargeback-report [YEAR-MONTH] [--anonymize]
 
         Arguments:
             YEAR-MONTH (optional, deprecated)
                 The YEAR-MONTH to run report for, eg 2024-09.
                 If not provided, generates a report for all available periods.
 
+        Options:
+            --anonymize
+                Replace usernames with pseudonyms and leave out emails. Counts
+                and service-account names are kept. Requires a server that
+                supports it; otherwise nothing is saved.
+
         Output:
-            Saves a JSON file: comet-chargeback-report.json (or comet-chargeback-report-{YEAR-MONTH}.json)
+            Saves a JSON file: comet-chargeback-report.json (or comet-chargeback-report-{YEAR-MONTH}.json),
+            with an "-anonymized" suffix under --anonymize
 
     usage-report
         Generate a usage report with experiment counts and statistics for one or more workspaces/projects.
@@ -206,12 +213,20 @@ Arguments:
         The YEAR-MONTH to run report for, eg 2024-09.
         If not provided, generates a report for all available periods.
 
+Options:
+    --anonymize
+        Replace usernames with pseudonyms and leave out emails. Counts and
+        service-account names are kept. Requires a server that supports it;
+        otherwise nothing is saved.
+
 Output:
-    Saves a JSON file: comet-chargeback-report.json (or comet-chargeback-report-{YEAR-MONTH}.json)
+    Saves a JSON file: comet-chargeback-report.json (or comet-chargeback-report-{YEAR-MONTH}.json),
+    with an "-anonymized" suffix under --anonymize
 
 Examples:
     cometx admin chargeback-report
     cometx admin chargeback-report 2024-09
+    cometx admin chargeback-report --anonymize
 """
     chargeback_parser = subparsers.add_parser(
         "chargeback-report",
@@ -228,6 +243,15 @@ Examples:
         metavar="YEAR-MONTH",
         type=str,
         default=None,
+    )
+    chargeback_parser.add_argument(
+        "--anonymize",
+        action="store_true",
+        default=False,
+        help=(
+            "Replace usernames with pseudonyms and leave out emails; counts and "
+            "service-account names are kept"
+        ),
     )
 
     # usage-report subcommand
@@ -620,13 +644,32 @@ def admin(parsed_args, remaining=None):
 
         if parsed_args.ACTION == "chargeback-report":
             print("Attempting to get chargeback report...")
+            anonymize = getattr(parsed_args, "anonymize", False)
             report = fetch_chargeback_report(
-                api, host=parsed_args.host, report_month=parsed_args.YEAR_MONTH
+                api,
+                host=parsed_args.host,
+                report_month=parsed_args.YEAR_MONTH,
+                anonymize=anonymize,
             )
+            # A server without anonymization ignores the parameter and returns
+            # the full report, usernames and emails included. Saving that under
+            # an "anonymized" name would hand out exactly what was meant to be
+            # withheld, so nothing is written.
+            if anonymize and not (
+                isinstance(report, dict) and report.get("anonymized") is True
+            ):
+                print(
+                    "ERROR: this Comet server does not support anonymized "
+                    "chargeback reports; nothing was saved. Upgrade the server, "
+                    "or run without --anonymize."
+                )
+                sys.exit(1)
+            filename = "comet-chargeback-report"
             if parsed_args.YEAR_MONTH:
-                filename = "comet-chargeback-report-%s.json" % parsed_args.YEAR_MONTH
-            else:
-                filename = "comet-chargeback-report.json"
+                filename += "-%s" % parsed_args.YEAR_MONTH
+            if anonymize:
+                filename += "-anonymized"
+            filename += ".json"
             print("Attempting to save chargeback report...")
             with open(filename, "w") as fp:
                 fp.write(json.dumps(report))

@@ -116,3 +116,30 @@ def test_a_successful_run_still_exits_zero(tmp_path, monkeypatch):
     with patch.object(admin_mod, "fetch_chargeback_report", return_value={"users": {}}):
         assert _run(["chargeback-report"]) == 0
     assert (tmp_path / "comet-chargeback-report.json").exists()
+
+
+def test_anonymize_saves_only_a_report_the_server_anonymized(tmp_path, monkeypatch):
+    import cometx.cli.admin as admin_mod
+
+    monkeypatch.chdir(tmp_path)
+    anonymized = {"users": {}, "anonymized": True}
+    with patch.object(
+        admin_mod, "fetch_chargeback_report", return_value=anonymized
+    ) as fetch:
+        assert _run(["chargeback-report", "--anonymize"]) == 0
+    assert fetch.call_args.kwargs["anonymize"] is True
+    assert (tmp_path / "comet-chargeback-report-anonymized.json").exists()
+
+
+def test_anonymize_refuses_a_report_from_a_server_without_support(
+    tmp_path, monkeypatch
+):
+    """An older server ignores the parameter and returns usernames and emails;
+    none of it may be written to disk."""
+    import cometx.cli.admin as admin_mod
+
+    monkeypatch.chdir(tmp_path)
+    identified = {"users": {"report": [{"username": "alice", "email": "a@x"}]}}
+    with patch.object(admin_mod, "fetch_chargeback_report", return_value=identified):
+        assert _run(["chargeback-report", "--anonymize"]) == 1
+    assert list(tmp_path.iterdir()) == []

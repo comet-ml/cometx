@@ -43,6 +43,7 @@ from cometx.cli.admin_growth_users import (
     em_user_breakdown_series,
     mpm_reported,
     opik_user_breakdown_series,
+    parse_opik_span_period,
     parse_users,
     parse_workspaces,
     platform_mix,
@@ -51,6 +52,7 @@ from cometx.cli.admin_growth_users import (
     workspace_active_stats,
     workspace_churn_series,
     workspace_org_totals,
+    workspace_spans_reported,
 )
 from cometx.utils import (
     InvalidServerURLError,
@@ -184,6 +186,17 @@ def _extract_service_account_names(payload) -> "set[str] | None":
                 names.add(name)
 
     return names or None
+
+
+def _merge_service_account_names(
+    fetched: "set[str] | None", from_chargeback: "set[str] | None"
+) -> "set[str] | None":
+    """Service-account names from the admin endpoint, plus those the chargeback
+    lists (servers with OPIK-9297). Both come from the server's own records, so
+    either alone is authoritative; `None` only when neither is available."""
+    if fetched is None:
+        return set(from_chargeback) if from_chargeback is not None else None
+    return set(fetched) | (from_chargeback or set())
 
 
 def _fetch_service_accounts(api) -> "set[str] | None":
@@ -894,9 +907,10 @@ class GrowthReporter:
                 )
 
         # Org-wide platform mix (chargeback): EM-only / Opik-only / both /
-        # neither. MPM has its own KPIs rather than being folded in here; Opik
-        # is a per-user proxy (a member's Opik usage is attributed to all
-        # their workspaces).
+        # neither. MPM has its own KPIs rather than being folded in here. Opik
+        # is exact when the chargeback carries per-workspace spans, otherwise a
+        # per-user proxy (a member's Opik usage is attributed to all their
+        # workspaces).
         if ws_records:
             mix = platform_mix(ws_records, people_users or [])
             mix_rows = [
@@ -911,7 +925,12 @@ class GrowthReporter:
                     "kind": "groupedBarsH",
                     "title": "Workspace platform mix",
                     "hint": (
-                        "org-wide (chargeback); Opik is a per-user proxy; "
+                        "org-wide (chargeback); "
+                        + (
+                            "Opik = spans logged this month; "
+                            if workspace_spans_reported(ws_records)
+                            else "Opik is a per-user proxy; "
+                        )
                         + self._mpm_note(ws_records)
                     ),
                     "data": {"rows": mix_rows},
@@ -1270,9 +1289,10 @@ class GrowthReporter:
     def _build_leaderboards_section(self, users, ws_records):
         """Top-N / bottom-N workspace and user leaderboards, all org-wide from
         chargeback. Experiments, projects and MPM models are ranked EXACTLY
-        from the chargeback per-workspace numbers; Opik spans from the chargeback
-        per-user rollup (a proxy: a member's spans are attributed to each of
-        their workspaces). Bottom-N is active-aware (strictly-positive,
+        from the chargeback per-workspace numbers. Opik spans are exact too
+        (the report month) when the chargeback carries per-workspace spans;
+        older servers only have the per-user rollup, a proxy that attributes a
+        member's spans to each of their workspaces. Bottom-N is active-aware (strictly-positive,
         ascending). Empty metrics are omitted; returns `None` when there is
         nothing to show."""
         n = self.leaderboard_top_n
@@ -1341,8 +1361,16 @@ class GrowthReporter:
                 org_exact_hint,
             )
 
-        # Opik spans: org-wide per-user rollup proxy.
-        if users:
+        # Opik spans: exact per-workspace for the report month when the server
+        # reports it, otherwise the org-wide per-user rollup proxy.
+        if ws_records and workspace_spans_reported(ws_records):
+            emit_ws(
+                "ws-spans",
+                "Opik spans",
+                {w.name: w.opik_span_count for w in ws_records if w.opik_span_count},
+                "org-wide, exact (chargeback per-workspace, this month)",
+            )
+        elif users:
             emit_ws(
                 "ws-spans",
                 "Opik spans",
@@ -1392,7 +1420,9 @@ class GrowthReporter:
         ("spans", "Opik spans"),
     ]
 
-    def _build_personal_vs_service_section(self, users, service_account_names):
+    def _build_personal_vs_service_section(
+        self, users, service_account_names, ws_records=None
+    ):
         """Personal-vs-service-account split (Task 8): one `groupedBarsH`
         chart per metric (experiments / data / spans), each showing
         Personal vs. Service totals via `classify_accounts`. A metric's
@@ -1402,7 +1432,7 @@ class GrowthReporter:
         if not users:
             return None
 
-        split = classify_accounts(users, service_account_names)
+        split = classify_accounts(users, service_account_names, ws_records)
         personal = split["personal"]
         service = split["service"]
         source = split["source"]
@@ -1423,12 +1453,17 @@ class GrowthReporter:
             service_value = service.get(key, 0)
             if not personal_value and not service_value:
                 continue
+            chart_hint = hint
+            if key == "spans" and split.get("spans_scope") == "report_month":
+                chart_hint = (
+                    hint + " Spans logged this month (chargeback per-workspace)."
+                )
             charts.append(
                 {
                     "id": f"chart-personal-vs-service-{key}",
                     "kind": "groupedBarsH",
                     "title": f"Personal vs. service accounts: {label}",
-                    "hint": hint,
+                    "hint": chart_hint,
                     "data": {
                         "rows": [
                             {"label": "Personal", "value": _num(personal_value)},
@@ -1565,7 +1600,10 @@ class GrowthReporter:
         try:
             personal_vs_service_section = None
             if people_users:
-                service_account_names = _fetch_service_accounts(self.api)
+                service_account_names = _merge_service_account_names(
+                    _fetch_service_accounts(self.api),
+                    parse_opik_span_period(scoped)["service_account_names"],
+                )
                 self._last_service_account_names = service_account_names
                 # `_fetch_service_accounts` already returns None on any failure
                 # (endpoint unavailable / unrecognized shape) and a set on
@@ -1575,7 +1613,7 @@ class GrowthReporter:
                 # discard the authoritative answer and fall back to the regex
                 # heuristic).
                 personal_vs_service_section = self._build_personal_vs_service_section(
-                    people_users, service_account_names
+                    people_users, service_account_names, ws_records
                 )
         except Exception as exc:
             print(
@@ -1600,7 +1638,9 @@ class GrowthReporter:
                 else None
             )
             split = (
-                classify_accounts(people_users, self._last_service_account_names)
+                classify_accounts(
+                    people_users, self._last_service_account_names, ws_records
+                )
                 if people_users
                 else None
             )
@@ -1617,6 +1657,7 @@ class GrowthReporter:
                     scope=scope,
                     excluded_personal_count=excluded_personal_count,
                     mpm_member_lookup=self._mpm_member_lookup,
+                    opik_span_period=parse_opik_span_period(scoped),
                 ),
             )
         except Exception as exc:
