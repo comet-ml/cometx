@@ -157,12 +157,17 @@ class TestAddMember:
     def test_request_exception(self, mock_post):
         import requests as req
 
-        mock_post.side_effect = req.exceptions.ConnectionError("timeout")
+        mock_post.side_effect = req.exceptions.ConnectionError(
+            "Max retries exceeded with url: https://user:pass@example.com/add"
+        )
         status, error = _add_member(
             "http://example.com/add", {}, "user@example.com", "ws1"
         )
         assert status == "failed"
         assert error["status"] == "exception"
+        assert error["error"] == "ConnectionError"
+        assert "user:pass" not in error["detail"]
+        assert "example.com/add" in error["detail"]
 
 
 class TestMigrateUsersDryRun:
@@ -288,3 +293,63 @@ class TestMigrateUsersDryRun:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNoCredentialsInOutput:
+    """Nothing secret reaches the terminal or the failures file.
+
+    The destination key's secret part and the credentials in its embedded base
+    URL must never be printed, even when every request fails with an error
+    that quotes the URL.
+    """
+
+    SECRET = "dest-secret-part"
+    USERINFO = "admin:hunter2"
+
+    def test_failed_run_prints_no_secret(self, tmp_path, capsys):
+        import requests as req
+
+        dest_key = _make_new_style_key(
+            f"https://{self.USERINFO}@dest.example.com"
+        ).replace("abc123", self.SECRET)
+        failures_file = tmp_path / "failures.json"
+        args = argparse.Namespace(
+            api_key=dest_key,
+            url=None,
+            source_api_key=None,
+            source_url=None,
+            chargeback_report="report.json",
+            create_workspaces=False,
+            dry_run=False,
+            failures_output=str(failures_file),
+        )
+        report = {
+            "workspaces": [
+                {
+                    "name": "ws1",
+                    "members": [{"email": "alice@example.com", "userName": "alice"}],
+                }
+            ]
+        }
+
+        def fail(url, **kwargs):
+            raise req.exceptions.ConnectionError(
+                f"Max retries exceeded with url: {url}"
+            )
+
+        with patch(
+            "cometx.cli.migrate_users._load_chargeback_report", return_value=report
+        ), patch("cometx.cli.migrate_users.requests.post", side_effect=fail):
+            migrate_users(args)
+
+        printed = capsys.readouterr().out
+        saved = failures_file.read_text()
+        lines = printed.splitlines()
+        assert "Destination URL: https://***@dest.example.com" in lines
+        assert (
+            "  [FAIL] 'alice@example.com' -> 'ws1' — exception: ConnectionError"
+            in lines
+        )
+        for secret in (self.SECRET, self.USERINFO):
+            assert secret not in printed
+            assert secret not in saved

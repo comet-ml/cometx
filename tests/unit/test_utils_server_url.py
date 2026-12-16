@@ -22,10 +22,19 @@ from cometx.utils import (
             "failed: GET https://u:p@host/api/x returned 403",
             "failed: GET https://***@host/api/x returned 403",
         ),
+        # an "@" inside the password is hidden too
+        ("https://admin:hunt@r2@dest.example.com", "https://***@dest.example.com"),
+        (
+            "Max retries exceeded with url: https://a:p@ss@h/x (Caused by x@y)",
+            "Max retries exceeded with url: https://***@h/x (Caused by x@y)",
+        ),
         # scheme-less base
         ("admin:s3cr3t@comet.internal", "***@comet.internal"),
-        # an @ in a path is not credentials
+        ("admin:hunt@r2@comet.internal", "***@comet.internal"),
+        # an @ in a path, query or fragment is not credentials
         ("https://comet.internal/a@b", "https://comet.internal/a@b"),
+        ("https://comet.internal?to=a@b", "https://comet.internal?to=a@b"),
+        ("https://comet.internal#a@b", "https://comet.internal#a@b"),
         # untouched when there is nothing to redact
         ("https://comet.internal/api", "https://comet.internal/api"),
         ("", ""),

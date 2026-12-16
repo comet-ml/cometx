@@ -615,6 +615,7 @@ def test_parse_workspaces_org_totals_and_platform_mix():
         "monitored_models": None,
         "mpm_checked": 0,
         "mpm_unchecked": 4,
+        "opik_spans": None,
     }
     # em-ws=EM only; opik-ws=Opik only (b has spans); both-ws=both; empty-ws=neither
     assert platform_mix(ws, parse_users(cb)) == {

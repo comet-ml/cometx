@@ -183,6 +183,8 @@ def test_workspaces_header_and_rows():
         "data_mb",
         "mpm_enabled",
         "num_monitored_models",
+        "opik_span_count",
+        "opik_service_account_span_count",
     ]
     ws = [
         WorkspaceRecord(
@@ -197,8 +199,9 @@ def test_workspaces_header_and_rows():
     # data_mb renders as a plain decimal string (never scientific notation)
     assert rows[0][:5] == [DATE, "research", 2, 24, 2130]
     assert float(rows[0][5]) == 12422.75
-    # MPM not reported by the server -> empty cells (NULL in Glue), not 0
-    assert rows[0][6:] == ["", ""]
+    # MPM and per-workspace spans not reported by the server -> empty cells
+    # (NULL in Glue), not 0
+    assert rows[0][6:] == ["", "", "", ""]
 
 
 def test_workspaces_rows_mpm_columns():
@@ -217,7 +220,7 @@ def test_workspaces_rows_mpm_columns():
     ]
     rows = build_workspaces_rows(ws, DATE)
     # 1/0 so SUM(mpm_enabled) counts MPM workspaces
-    assert [r[6:] for r in rows] == [[1, 3], [0, 0], [1, ""]]
+    assert [r[6:8] for r in rows] == [[1, 3], [0, 0], [1, ""]]
 
 
 def test_collect_org_kpis_mpm_metrics():

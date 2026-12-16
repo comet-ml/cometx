@@ -251,9 +251,13 @@ def _add_member(url, headers, email, workspace_name):
         }
 
     except requests.exceptions.RequestException as e:
+        # Only the exception type is printed: requests puts the request URL in
+        # its messages, and that URL may carry credentials. The redacted message
+        # goes to the failures file for troubleshooting.
         return "failed", {
             "status": "exception",
-            "error": str(e),
+            "error": type(e).__name__,
+            "detail": redact_url_userinfo(str(e)),
         }
 
 
@@ -298,10 +302,12 @@ def migrate_users(parsed_args):
             # error rather than letting it crash with a traceback. Matched on
             # its own type so a non-JSON 200 (json.JSONDecodeError, also a
             # ValueError) isn't misreported as a bad URL.
-            print(f"[ERROR] Invalid source server URL: {e}")
+            print(f"[ERROR] Invalid source server URL: {redact_url_userinfo(str(e))}")
             sys.exit(1)
         except requests.exceptions.RequestException as e:
-            print(f"[ERROR] Failed to fetch chargeback report: {e}")
+            print(
+                f"[ERROR] Failed to fetch chargeback report: {redact_url_userinfo(str(e))}"
+            )
             sys.exit(1)
         except ValueError as e:
             # json.JSONDecodeError from response.json(): the endpoint answered
@@ -309,7 +315,7 @@ def migrate_users(parsed_args):
             # login page in front of the Comet server.
             print(
                 "[ERROR] The chargeback endpoint did not return JSON "
-                f"(is {redact_url_userinfo(source_url)} behind a login/proxy?): {e}"
+                f"(is {redact_url_userinfo(source_url)} behind a login/proxy?): {redact_url_userinfo(str(e))}"
             )
             sys.exit(1)
 
@@ -326,7 +332,9 @@ def migrate_users(parsed_args):
         try:
             existing = _get_existing_workspaces(dest_url, headers)
         except requests.exceptions.RequestException as e:
-            print(f"[ERROR] Failed to list destination workspaces: {e}")
+            print(
+                f"[ERROR] Failed to list destination workspaces: {redact_url_userinfo(str(e))}"
+            )
             sys.exit(1)
 
         ws_created = 0
@@ -338,7 +346,9 @@ def migrate_users(parsed_args):
                     print(f"  [CREATED] Workspace '{ws_name}'")
                     ws_created += 1
                 except requests.exceptions.RequestException as e:
-                    print(f"  [ERROR] Failed to create workspace '{ws_name}': {e}")
+                    print(
+                        f"  [ERROR] Failed to create workspace '{ws_name}': {redact_url_userinfo(str(e))}"
+                    )
         print(f"Created {ws_created} new workspace(s)\n")
     elif create_workspaces and dry_run:
         print("[DRY RUN] Would check/create workspaces on destination\n")
@@ -433,8 +443,8 @@ def migrate_users(parsed_args):
     print(f"  Failures             : {total_failed}")
 
     if dry_run:
-        print(f"\n  *** DRY RUN MODE — no API calls were made ***")
-        print(f"  *** Remove --dry-run to execute for real ***")
+        print("\n  *** DRY RUN MODE — no API calls were made ***")
+        print("  *** Remove --dry-run to execute for real ***")
 
     if failures:
         with open(failures_output, "w") as f:

@@ -86,16 +86,13 @@ def get_file_extension(file_path):
         return ext
 
 
-def display_invalid_api_key(api_key=None, cloud_url=None):
+def display_invalid_api_key(*, cloud_url=None):
+    # The key itself is never echoed, not even in part: it is a credential, and
+    # the message is just as actionable without it.
+    url = cloud_url or get_root_url(get_config("comet.url_override"))
     print(
-        "Invalid Comet API Key %r for %r"
-        % (
-            api_key or get_config("comet.api_key"),
-            cloud_url
-            or get_root_url(
-                get_config("comet.url_override"),
-            ),
-        )
+        "Invalid Comet API key for %r. Check COMET_API_KEY or the comet.api_key "
+        "setting in your Comet config." % redact_url_userinfo(url)
     )
 
 
@@ -394,12 +391,13 @@ ALLOWED_SERVER_SCHEMES = ("http", "https")
 # `scheme://userinfo@` anywhere in the value -- unanchored so a URL quoted in
 # the middle of an exception message is caught too. The userinfo class excludes
 # `/?#` and whitespace so an `@` later in a path, query, or sentence can't be
-# mistaken for credentials.
+# mistaken for credentials. It runs to the last `@` before the host, as urllib
+# splits userinfo, so a password containing `@` is hidden in full.
 _SCHEME_USERINFO_RE = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<info>[^/?#@\s]+)@"
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<info>[^/?#\s]+)@"
 )
 # A scheme-less base (`user:pass@host`), only at the very start of the value.
-_BARE_USERINFO_RE = re.compile(r"^[^/?#@\s]+@")
+_BARE_USERINFO_RE = re.compile(r"^[^/?#\s]+@")
 
 
 def exception_text(exc):
@@ -554,14 +552,16 @@ def admin_api_url(base, path):
     return "%s://%s%s%s" % (parsed.scheme, parsed.netloc, prefix, path)
 
 
-def fetch_chargeback_report(api, host=None, report_month=None):
+def fetch_chargeback_report(api, host=None, report_month=None, anonymize=False):
     """Fetch the admin chargeback report JSON.
 
     Single source for the `/api/admin/chargeback/report` call used by the
     chargeback-report action, migrate-users, and growth-report. `host`
     overrides the base URL derived from `api.config["comet.url_override"]`;
-    `report_month` (YYYY-MM) adds `?reportMonth=`. The base's path prefix (if
-    any) is preserved -- see `admin_api_url`.
+    `report_month` (YYYY-MM) adds `?reportMonth=`; `anonymize` adds
+    `?anonymize=true`, which servers that support it answer with usernames
+    replaced by pseudonyms and emails left out (and `"anonymized": true` in the
+    body). The base's path prefix (if any) is preserved -- see `admin_api_url`.
     """
     if host is not None:
         base = host
@@ -571,6 +571,8 @@ def fetch_chargeback_report(api, host=None, report_month=None):
     # Pass reportMonth as a query param so it's URL-encoded rather than
     # interpolated raw into the URL.
     params = {"reportMonth": report_month} if report_month else {}
+    if anonymize:
+        params["anonymize"] = "true"
     response = api._client.get(
         url, headers={"Authorization": api.api_key}, params=params
     )

@@ -237,7 +237,7 @@ def _looks_like_service_account(user: UserRecord) -> bool:
     return bool(domain and _SERVICE_ACCOUNT_DOMAIN_PATTERN.search(domain))
 
 
-def classify_accounts(users, service_account_names=None) -> dict:
+def classify_accounts(users, service_account_names=None, workspaces=None) -> dict:
     """Split all NON-DELETED users into "personal" vs "service" buckets and
     sum experiments / data / spans across each bucket (suspended users are
     still non-deleted, so they are included in whichever bucket they land
@@ -254,6 +254,13 @@ def classify_accounts(users, service_account_names=None) -> dict:
     isn't present in this deployment), falls back to a labeled regex
     heuristic (`_looks_like_service_account`) and reports `source` as
     "heuristic" so callers can surface which method produced the split.
+
+    Spans: service accounts are not licensed users, so the per-user totals
+    never include their spans. When `workspaces` carry per-workspace span
+    counts, the span split comes from them instead -- the service part is what
+    the server attributes to service accounts, the personal part the rest --
+    and covers the chargeback's report month rather than all time.
+    `spans_scope` says which: "report_month" or "lifetime".
     """
     if service_account_names is not None:
         source = "admin_api"
@@ -281,10 +288,19 @@ def classify_accounts(users, service_account_names=None) -> dict:
         bucket["data"] += user.data_logged_mb or 0
         bucket["spans"] += user.opik_span_count or 0
 
+    spans_scope = "lifetime"
+    if workspaces and _service_spans_known(workspaces):
+        service_spans = sum(w.opik_service_account_span_count or 0 for w in workspaces)
+        all_spans = sum(w.opik_span_count or 0 for w in workspaces)
+        totals["service"]["spans"] = service_spans
+        totals["personal"]["spans"] = all_spans - service_spans
+        spans_scope = "report_month"
+
     return {
         "personal": totals["personal"],
         "service": totals["service"],
         "source": source,
+        "spans_scope": spans_scope,
     }
 
 
@@ -726,6 +742,11 @@ class WorkspaceRecord:
     mpm_enabled: "bool | None" = None
     num_monitored_models: "int | None" = None
     monitored_models: "tuple" = ()  # monitored model names, when listed
+    # Opik spans logged in this workspace during the chargeback report's month,
+    # and the part logged with service accounts (OPIK-9297). `None` when the
+    # server's chargeback predates per-workspace spans -- distinct from zero.
+    opik_span_count: "int | None" = None
+    opik_service_account_span_count: "int | None" = None
 
 
 def _parse_mpm(w: dict) -> "tuple[bool | None, int | None, tuple]":
@@ -764,6 +785,76 @@ def _parse_mpm(w: dict) -> "tuple[bool | None, int | None, tuple]":
     return enabled, count, names
 
 
+def _count_or_none(value) -> "int | None":
+    """A non-negative whole count, or `None` when absent or malformed."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
+def _parse_opik_spans(w: dict) -> "tuple[int | None, int | None]":
+    """Read a chargeback workspace's Opik span fields: the month's total
+    (`opikSpanCount`) and the service-account part, summed from the
+    `opikSpanUsers` entries flagged `serviceAccount`. Both `None` when the
+    server does not report per-workspace spans."""
+    total = _count_or_none(w.get("opikSpanCount"))
+    if total is None:
+        return None, None
+    service_counts = [
+        _count_or_none(u.get("opikSpanCount"))
+        for u in w.get("opikSpanUsers") or []
+        if isinstance(u, dict) and u.get("serviceAccount") is True
+    ]
+    # A service-account entry with an unknown count makes the whole service
+    # part unknown: counting it as 0 would move its spans to "personal".
+    if any(count is None for count in service_counts):
+        return total, None
+    return total, sum(service_counts)
+
+
+def _service_spans_known(workspaces: "list[WorkspaceRecord]") -> bool:
+    """True when the month's spans can be split exactly: per-workspace counts
+    are reported and every reported workspace's service-account part is known.
+    Otherwise `classify_accounts` keeps the lifetime per-user split."""
+    return workspace_spans_reported(workspaces) and all(
+        w.opik_service_account_span_count is not None
+        for w in workspaces
+        if w.opik_span_count is not None
+    )
+
+
+def workspace_spans_reported(workspaces: "list[WorkspaceRecord]") -> bool:
+    """True when the chargeback carries per-workspace Opik span counts (servers
+    that include OPIK-9297). False means only the per-user lifetime totals are
+    available, and per-workspace Opik usage can only be approximated."""
+    return any(w.opik_span_count is not None for w in workspaces)
+
+
+def parse_opik_span_period(chargeback: dict) -> dict:
+    """The chargeback's report-level Opik span fields: the first day span data
+    exists (`data_available_from`), the last day the counts include
+    (`counts_through`), and the service-account names it lists
+    (`service_account_names`, `None` when the server does not list them)."""
+    chargeback = chargeback or {}
+    raw_accounts = chargeback.get("serviceAccounts")
+    names = None
+    if isinstance(raw_accounts, list):
+        names = {
+            a.get("name")
+            for a in raw_accounts
+            if isinstance(a, dict) and isinstance(a.get("name"), str)
+        }
+    return {
+        "data_available_from": chargeback.get("opikSpanDataAvailableFrom"),
+        "counts_through": chargeback.get("opikSpanCountsThrough"),
+        "service_account_names": names,
+    }
+
+
 def mpm_reported(workspaces: "list[WorkspaceRecord]") -> bool:
     """True when MPM presence is known for any workspace. False means it was
     not collected: callers should say so rather than show zero."""
@@ -773,8 +864,8 @@ def mpm_reported(workspaces: "list[WorkspaceRecord]") -> bool:
 def parse_workspaces(chargeback: dict) -> "list[WorkspaceRecord]":
     """Parse `chargeback["workspaces"]` into `WorkspaceRecord`s. `projects` may
     be a list (its length is the project count) or already a number; both are
-    tolerated. These are EM/experiment projects -- chargeback does not carry
-    Opik projects. MPM presence (`mpmEnabled` / `monitoredModels`) is parsed
+    tolerated. These are EM/experiment projects; Opik usage is carried
+    separately, as the month's span counts (see `_parse_opik_spans`). MPM presence (`mpmEnabled` / `monitoredModels`) is parsed
     when present (merged in by `admin_growth_mpm`); see `_parse_mpm`."""
     out = []
     for w in (chargeback or {}).get("workspaces") or []:
@@ -789,6 +880,7 @@ def parse_workspaces(chargeback: dict) -> "list[WorkspaceRecord]":
             m.get("userName") for m in (w.get("members") or []) if m.get("userName")
         )
         mpm_enabled, num_monitored, monitored = _parse_mpm(w)
+        opik_spans, opik_service_spans = _parse_opik_spans(w)
         out.append(
             WorkspaceRecord(
                 name=w.get("name"),
@@ -799,6 +891,8 @@ def parse_workspaces(chargeback: dict) -> "list[WorkspaceRecord]":
                 mpm_enabled=mpm_enabled,
                 num_monitored_models=num_monitored,
                 monitored_models=monitored,
+                opik_span_count=opik_spans,
+                opik_service_account_span_count=opik_service_spans,
             )
         )
     return out
@@ -826,6 +920,11 @@ def workspace_org_totals(workspaces: "list[WorkspaceRecord]") -> dict:
         "monitored_models": (
             sum(w.num_monitored_models or 0 for w in workspaces) if reported else None
         ),
+        "opik_spans": (
+            sum(w.opik_span_count or 0 for w in workspaces)
+            if workspace_spans_reported(workspaces)
+            else None
+        ),
         "mpm_checked": sum(1 for w in workspaces if w.mpm_enabled is not None),
         "mpm_unchecked": sum(1 for w in workspaces if w.num_monitored_models is None),
     }
@@ -838,15 +937,20 @@ def platform_mix(
     both / neither.
 
     EM = the workspace has experiments or projects (chargeback, reliable).
-    Opik = a member has `opik_span_count > 0`. This is a PROXY: chargeback
-    carries Opik usage only per-user, so a user active in several workspaces
-    has their Opik usage attributed to all of them (possible false positives).
+    Opik = the workspace logged spans in the report month, when the chargeback
+    carries per-workspace span counts. Older servers carry Opik usage only
+    per-user, so Opik then falls back to a PROXY -- a member has
+    `opik_span_count > 0` -- and a user active in several workspaces has their
+    Opik usage attributed to all of them (possible false positives).
     MPM is deliberately NOT folded in (it would make 8 buckets and break
     comparability with earlier reports); it has its own KPIs instead."""
     opik_ws = set()
-    for u in users:
-        if (u.opik_span_count or 0) > 0:
-            opik_ws.update(u.workspaces)
+    if workspace_spans_reported(workspaces):
+        opik_ws = {w.name for w in workspaces if (w.opik_span_count or 0) > 0}
+    else:
+        for u in users:
+            if (u.opik_span_count or 0) > 0:
+                opik_ws.update(u.workspaces)
     counts = {"em_only": 0, "opik_only": 0, "both": 0, "neither": 0}
     for w in workspaces:
         em = (w.num_experiments or 0) > 0 or w.num_projects > 0

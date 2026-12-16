@@ -63,6 +63,24 @@ Each user entry in the report contains:
 - **"sdkUsageCount"**: Number of SDK interactions a user has made.
 - **"sdkUsageUpdateTs":** Timestamp of the last update to sdkUsageCount.
 
+On servers that report Opik usage per workspace, the report also contains:
+
+- **"opikSpanCount":** Opik spans logged in the report month, across all workspaces.
+- **"opikSpanDataAvailableFrom":** The first day span data exists, so a zero can be told apart from "no data yet".
+- **"opikSpanCountsThrough":** The last day the counts include (spans arrive a day behind).
+- **"serviceAccounts":** Each service account, with its spans in the report month per workspace. Service accounts are not licensed users and don't count towards `numberOfUsers`.
+- Per workspace: **"opikSpanCount"**, **"opikProjects"** (spans per Opik project) and **"opikSpanUsers"** (spans per user, with `"serviceAccount": true` on service accounts).
+
+### Anonymized report
+
+```shell
+cometx admin chargeback-report --anonymize
+```
+
+Saves `comet-chargeback-report-anonymized.json`, in which usernames, workspace names and project names are replaced by pseudonyms, and emails and workspace and project ids are left out. A personal workspace gets its user's pseudonym. Counts and service-account names are kept. The same user gets the same pseudonym throughout the report. Pseudonyms stay the same across reports only when the server sets `CHARGEBACK_REPORT_PSEUDONYM_KEY`.
+
+If the server doesn't support anonymization it returns the full report; `cometx` then saves nothing and exits with an error. The saved file can be passed to `cometx admin growth-report --chargeback-report`.
+
 ## usage-report
 
 Generate a PDF usage report with experiment counts and statistics for one or more workspaces/projects, or
@@ -216,14 +234,14 @@ The report generates a single self-contained HTML file containing:
 
 - An **Organization overview (chargeback)** section with org-wide KPIs (Total workspaces, Total EM projects, New in {window} (% of base), Active workspaces %, plus MPM workspaces and Monitored models with `--mpm`), a workspace platform-mix chart (EM / Opik / both / neither), workspace total-vs-active and added-vs-deleted charts, and a by-workspace table (with an MPM models column under `--mpm`).
 - A **Users** section with Total / Active (`--active-window`) / Active % / New in {window} KPIs, plus active-vs-total, adoption-rate, per-capability, and user-churn charts.
-- A **Leaderboards** section ranking workspaces (by experiments and EM projects, exact from chargeback; by MPM monitored models under `--mpm`) and users (by Opik spans and EM activity), as top-N and active-aware bottom-N. Metrics with no data are omitted.
-- A **Personal vs Service accounts** section splitting experiments / data / spans between personal and service accounts. Service accounts are identified from the admin service-accounts API when available, falling back to a labeled regex heuristic; the source is shown in the panel hint.
+- A **Leaderboards** section ranking workspaces (by experiments and EM projects, exact from chargeback; by Opik spans, exact for the report month on servers that report per-workspace spans; by MPM monitored models under `--mpm`) and users (by Opik spans and EM activity), as top-N and active-aware bottom-N. Metrics with no data are omitted.
+- A **Personal vs Service accounts** section splitting experiments / data / spans between personal and service accounts. Service accounts are identified from the admin service-accounts API and the chargeback's own service-account list when available, falling back to a labeled regex heuristic; the source is shown in the panel hint. On servers that report per-workspace spans, the spans split covers the report month and includes spans logged with service accounts; otherwise it sums the per-user lifetime totals, which never include service accounts.
 
 ### Caveats
 
 - **Chargeback is required.** The whole report is derived from the admin chargeback report; without admin access the command errors out (non-zero exit).
 - **Workspace "created" is a proxy** — the earliest member `createdAt` in that workspace, since chargeback has no workspace-creation timestamp. The added-vs-deleted "deleted" series is also a best-effort proxy (all members removed) and typically reads ~0.
-- **"Total projects" counts EM projects only** — chargeback's per-workspace `projects[]` covers Experiment Management. Opik projects and MPM aren't represented there (Opik appears only as a per-user span count; MPM comes only from `--mpm`, below), so the platform mix uses an Opik per-user proxy and excludes MPM.
+- **"Total projects" counts EM projects only** — chargeback's per-workspace `projects[]` covers Experiment Management. Opik usage comes from the per-workspace span counts for the report month on servers that report them; older servers carry Opik only as a per-user span count, and the platform mix then uses an Opik per-user proxy. MPM comes only from `--mpm`, below, and is excluded from the platform mix.
 - **MPM comes from `--mpm`, not chargeback.** It reflects which models are monitored *now*, so past months can't be reconstructed; a trend builds up from monthly `--csv-dir` exports. A workspace whose MPM lookup fails is reported as unknown (empty in the CSV), never as zero, and the report says how many workspaces were checked. Counts are only complete when the key's user is an organization admin or a member of every workspace (see `--mpm`). `nb_models_registered` from the monthly usage report is not used: it counts every registry model and overstates MPM adoption.
 - **The people layer degrades independently.** If the chargeback payload parses but a section's inputs are missing, a warning is printed and only that section is dropped — the rest of the report still generates.
 
@@ -255,7 +273,9 @@ numeric/date types instead of typing everything as `string`.
 this table. The column exists so it is present and typed for a Glue crawler.
 Use the `deleted_users` KPI to see how many were excluded.
 
-**`growth_workspaces.csv`**: `report_date, workspace, member_count, num_projects, num_experiments, data_mb, mpm_enabled, num_monitored_models`
+**`growth_workspaces.csv`**: `report_date, workspace, member_count, num_projects, num_experiments, data_mb, mpm_enabled, num_monitored_models, opik_span_count, opik_service_account_span_count`
+
+`opik_span_count` is the Opik spans logged in the workspace during the chargeback's report month, and `opik_service_account_span_count` the part of it logged with service accounts. Both are empty when the server doesn't report per-workspace spans. On such servers `growth_org_kpis.csv` also gets `opik_spans`, plus the `label` metrics `opik_span_data_available_from` and `opik_span_counts_through`.
 
 `mpm_enabled` is `1`/`0` (so `SUM(mpm_enabled)` counts MPM workspaces) and `num_monitored_models` is a count; both are empty unless `--mpm` was given and that workspace could be checked. With `--mpm`, `growth_org_kpis.csv` also gets `mpm_workspaces`, `total_monitored_models`, `mpm_workspaces_unchecked`, and `mpm_member_lookup`. That last one is a `label` metric: its `metric_text` says how the `/api/mpm/v3/workspaces` call went (`ok`, `refused` for a 401/403, `not_found` for a 404, or `error`). Anything but `ok` means every workspace was checked through the registry instead. `refused` is the one to watch: the counts may be low, because the registry hides private models in other workspaces from users who aren't organization admins. The two totals cover only the workspaces that could be checked, so they are exact only when `mpm_workspaces_unchecked` is 0; otherwise they are lower bounds, and the HTML report labels them that way.
 
@@ -263,7 +283,7 @@ Use the `deleted_users` KPI to see how many were excluded.
 
 `metric_value` is strictly numeric (or empty), so Glue types it as a number and QuickSight can aggregate it without casts. Metrics whose payload is text carry unit `label`, leave `metric_value` empty, and put their value in `metric_text` (empty for every numeric metric).
 
-The `label` metrics describe how the run was produced: `service_account_source` (`admin_api` or `heuristic`) and `scope`, which is one of:
+The `label` metrics describe how the run was produced: `service_account_source` (`admin_api` or `heuristic`), `spans_scope` (`report_month` when `personal_spans` / `service_spans` come from the per-workspace counts, `lifetime` when they sum the per-user totals) and `scope`, which is one of:
 
 | `scope` | Meaning |
 |---|---|

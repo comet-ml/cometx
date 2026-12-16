@@ -151,3 +151,18 @@ def test_fetch_chargeback_rejects_malformed_host_override():
     with pytest.raises(InvalidServerURLError):
         fetch_chargeback_report(api, host="not-a-url")
     api._client.get.assert_not_called()
+
+
+def test_fetch_chargeback_requests_anonymized_report():
+    from cometx.utils import fetch_chargeback_report
+
+    api = MagicMock()
+    api.config = {"comet.url_override": "https://comet.example.com"}
+    api.api_key = "KEY"
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {}
+    api._client.get.return_value = resp
+
+    fetch_chargeback_report(api, anonymize=True)
+
+    assert api._client.get.call_args.kwargs["params"] == {"anonymize": "true"}
