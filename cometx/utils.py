@@ -86,7 +86,7 @@ def get_file_extension(file_path):
         return ext
 
 
-def display_invalid_api_key(cloud_url=None):
+def display_invalid_api_key(*, cloud_url=None):
     # The key itself is never echoed, not even in part: it is a credential, and
     # the message is just as actionable without it.
     url = cloud_url or get_root_url(get_config("comet.url_override"))
@@ -391,12 +391,13 @@ ALLOWED_SERVER_SCHEMES = ("http", "https")
 # `scheme://userinfo@` anywhere in the value -- unanchored so a URL quoted in
 # the middle of an exception message is caught too. The userinfo class excludes
 # `/?#` and whitespace so an `@` later in a path, query, or sentence can't be
-# mistaken for credentials.
+# mistaken for credentials. It runs to the last `@` before the host, as urllib
+# splits userinfo, so a password containing `@` is hidden in full.
 _SCHEME_USERINFO_RE = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<info>[^/?#@\s]+)@"
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<info>[^/?#\s]+)@"
 )
 # A scheme-less base (`user:pass@host`), only at the very start of the value.
-_BARE_USERINFO_RE = re.compile(r"^[^/?#@\s]+@")
+_BARE_USERINFO_RE = re.compile(r"^[^/?#\s]+@")
 
 
 def exception_text(exc):

@@ -181,9 +181,13 @@ class TestDisplayInvalidApiKey:
             "COMET_API_KEY or the comet.api_key setting in your Comet config."
         )
 
+    def test_rejects_a_positional_argument(self):
+        with pytest.raises(TypeError):
+            display_invalid_api_key("a-key-passed-by-position")
+
     @patch("builtins.print")
     def test_redacts_credentials_in_the_url(self, mock_print):
-        display_invalid_api_key("https://user:pass@comet.example.com")
+        display_invalid_api_key(cloud_url="https://user:pass@comet.example.com")
 
         mock_print.assert_called_once_with(
             "Invalid Comet API key for 'https://***@comet.example.com'. Check "
