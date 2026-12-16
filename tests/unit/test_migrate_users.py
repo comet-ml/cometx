@@ -344,8 +344,12 @@ class TestNoCredentialsInOutput:
 
         printed = capsys.readouterr().out
         saved = failures_file.read_text()
-        assert "dest.example.com" in printed
-        assert "ConnectionError" in printed
+        lines = printed.splitlines()
+        assert "Destination URL: https://***@dest.example.com" in lines
+        assert (
+            "  [FAIL] 'alice@example.com' -> 'ws1' — exception: ConnectionError"
+            in lines
+        )
         for secret in (self.SECRET, self.USERINFO):
             assert secret not in printed
             assert secret not in saved

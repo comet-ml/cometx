@@ -176,19 +176,19 @@ class TestDisplayInvalidApiKey:
     ):
         display_invalid_api_key()
 
-        mock_print.assert_called_once()
-        message = mock_print.call_args[0][0]
-        assert "Invalid Comet API key" in message
-        assert "https://comet.example.com" in message
-        assert "configured-secret-key" not in message
+        mock_print.assert_called_once_with(
+            "Invalid Comet API key for 'https://comet.example.com'. Check "
+            "COMET_API_KEY or the comet.api_key setting in your Comet config."
+        )
 
     @patch("builtins.print")
     def test_redacts_credentials_in_the_url(self, mock_print):
         display_invalid_api_key("https://user:pass@comet.example.com")
 
-        message = mock_print.call_args[0][0]
-        assert "user:pass" not in message
-        assert "comet.example.com" in message
+        mock_print.assert_called_once_with(
+            "Invalid Comet API key for 'https://***@comet.example.com'. Check "
+            "COMET_API_KEY or the comet.api_key setting in your Comet config."
+        )
 
 
 class TestGetQueryExperiments:
