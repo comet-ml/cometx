@@ -216,8 +216,10 @@ def test_classify_accounts_keeps_lifetime_split_when_a_service_part_is_unknown()
 
     assert _by_name(workspaces)["risk"].opik_service_account_span_count is None
     assert split["spans_scope"] == "lifetime"
-    assert isinstance(split["personal"]["spans"], int)
-    assert isinstance(split["service"]["spans"], int)
+    # The per-user lifetime totals, as on an older server: the month's 20
+    # service-account spans are not moved into "personal".
+    assert split["personal"]["spans"] == 570
+    assert split["service"]["spans"] == 0
 
 
 def test_parse_opik_span_period():
