@@ -77,7 +77,7 @@ On servers that report Opik usage per workspace, the report also contains:
 cometx admin chargeback-report --anonymize
 ```
 
-Saves `comet-chargeback-report-anonymized.json`, in which usernames and workspace names are replaced by pseudonyms and emails are left out. A personal workspace gets its user's pseudonym. Counts and service-account names are kept. The same user gets the same pseudonym throughout the report. Pseudonyms stay the same across reports only when the server sets `CHARGEBACK_REPORT_PSEUDONYM_KEY`.
+Saves `comet-chargeback-report-anonymized.json`, in which usernames, workspace names and project names are replaced by pseudonyms, and emails and workspace and project ids are left out. A personal workspace gets its user's pseudonym. Counts and service-account names are kept. The same user gets the same pseudonym throughout the report. Pseudonyms stay the same across reports only when the server sets `CHARGEBACK_REPORT_PSEUDONYM_KEY`.
 
 If the server doesn't support anonymization it returns the full report; `cometx` then saves nothing and exits with an error. The saved file can be passed to `cometx admin growth-report --chargeback-report`.
 
