@@ -289,7 +289,7 @@ def classify_accounts(users, service_account_names=None, workspaces=None) -> dic
         bucket["spans"] += user.opik_span_count or 0
 
     spans_scope = "lifetime"
-    if workspaces and workspace_spans_reported(workspaces):
+    if workspaces and _service_spans_known(workspaces):
         service_spans = sum(w.opik_service_account_span_count or 0 for w in workspaces)
         all_spans = sum(w.opik_span_count or 0 for w in workspaces)
         totals["service"]["spans"] = service_spans
@@ -804,12 +804,27 @@ def _parse_opik_spans(w: dict) -> "tuple[int | None, int | None]":
     total = _count_or_none(w.get("opikSpanCount"))
     if total is None:
         return None, None
-    service = sum(
-        _count_or_none(u.get("opikSpanCount")) or 0
+    service_counts = [
+        _count_or_none(u.get("opikSpanCount"))
         for u in w.get("opikSpanUsers") or []
         if isinstance(u, dict) and u.get("serviceAccount") is True
+    ]
+    # A service-account entry with an unknown count makes the whole service
+    # part unknown: counting it as 0 would move its spans to "personal".
+    if any(count is None for count in service_counts):
+        return total, None
+    return total, sum(service_counts)
+
+
+def _service_spans_known(workspaces: "list[WorkspaceRecord]") -> bool:
+    """True when the month's spans can be split exactly: per-workspace counts
+    are reported and every reported workspace's service-account part is known.
+    Otherwise `classify_accounts` keeps the lifetime per-user split."""
+    return workspace_spans_reported(workspaces) and all(
+        w.opik_service_account_span_count is not None
+        for w in workspaces
+        if w.opik_span_count is not None
     )
-    return total, service
 
 
 def workspace_spans_reported(workspaces: "list[WorkspaceRecord]") -> bool:

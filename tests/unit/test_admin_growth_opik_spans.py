@@ -3,6 +3,8 @@ report (OPIK-9297), and the fallback to per-user totals on older servers."""
 
 from unittest.mock import MagicMock
 
+import pytest
+
 DATE = "2026-12-15"
 
 
@@ -120,6 +122,102 @@ def test_parse_workspaces_leaves_spans_unknown_on_older_servers_and_bad_values()
         }
     )
     assert [w.opik_span_count for w in malformed] == [None, None]
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (5, 5),
+        (0, 0),
+        (5.0, 5),
+        (5.5, None),
+        (-1, None),
+        (-1.0, None),
+        (True, None),
+        (False, None),
+        ("5", None),
+        (None, None),
+    ],
+)
+def test_count_or_none(value, expected):
+    from cometx.cli.admin_growth_users import _count_or_none
+
+    assert _count_or_none(value) == expected
+
+
+@pytest.mark.parametrize(
+    "workspace, expected",
+    [
+        ({"opikSpanCount": True}, (None, None)),
+        ({"opikSpanCount": 9.0}, (9, 0)),
+        (
+            {
+                "opikSpanCount": 9,
+                "opikSpanUsers": [
+                    "sa-text-entry",
+                    None,
+                    {"userName": "sa-a", "serviceAccount": True, "opikSpanCount": 4.0},
+                    {"userName": "sa-b", "serviceAccount": "true", "opikSpanCount": 2},
+                    {"userName": "sa-c", "serviceAccount": 1, "opikSpanCount": 2},
+                    {"userName": "alice", "opikSpanCount": 3},
+                ],
+            },
+            (9, 4),
+        ),
+        (
+            {
+                "opikSpanCount": 9,
+                "opikSpanUsers": [
+                    {"userName": "sa-a", "serviceAccount": True, "opikSpanCount": 4},
+                    {"userName": "sa-b", "serviceAccount": True, "opikSpanCount": "x"},
+                ],
+            },
+            (9, None),
+        ),
+        (
+            {
+                "opikSpanCount": 9,
+                "opikSpanUsers": [
+                    {"userName": "alice", "opikSpanCount": "x"},
+                ],
+            },
+            (9, 0),
+        ),
+    ],
+    ids=[
+        "bool-total",
+        "whole-float-total",
+        "only-entries-flagged-true-count",
+        "unknown-service-count",
+        "unknown-personal-count-ignored",
+    ],
+)
+def test_parse_opik_spans_edge_cases(workspace, expected):
+    from cometx.cli.admin_growth_users import _parse_opik_spans
+
+    assert _parse_opik_spans(workspace) == expected
+
+
+def test_classify_accounts_keeps_lifetime_split_when_a_service_part_is_unknown():
+    from cometx.cli.admin_growth_users import (
+        classify_accounts,
+        parse_users,
+        parse_workspaces,
+    )
+
+    chargeback = _chargeback()
+    risk = next(w for w in chargeback["workspaces"] if w["name"] == "risk")
+    for user in risk["opikSpanUsers"]:
+        if user.get("serviceAccount") is True:
+            user["opikSpanCount"] = "unknown"
+    workspaces = parse_workspaces(chargeback)
+
+    split = classify_accounts(parse_users(chargeback), {"sa-risk"}, workspaces)
+
+    assert _by_name(workspaces)["risk"].opik_service_account_span_count is None
+    assert split["spans_scope"] == "lifetime"
+    assert isinstance(split["personal"]["spans"], int)
+    assert isinstance(split["service"]["spans"], int)
 
 
 def test_parse_opik_span_period():
