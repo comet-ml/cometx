@@ -86,16 +86,13 @@ def get_file_extension(file_path):
         return ext
 
 
-def display_invalid_api_key(api_key=None, cloud_url=None):
+def display_invalid_api_key(cloud_url=None):
+    # The key itself is never echoed, not even in part: it is a credential, and
+    # the message is just as actionable without it.
+    url = cloud_url or get_root_url(get_config("comet.url_override"))
     print(
-        "Invalid Comet API Key %r for %r"
-        % (
-            api_key or get_config("comet.api_key"),
-            cloud_url
-            or get_root_url(
-                get_config("comet.url_override"),
-            ),
-        )
+        "Invalid Comet API key for %r. Check COMET_API_KEY or the comet.api_key "
+        "setting in your Comet config." % redact_url_userinfo(url)
     )
 
 

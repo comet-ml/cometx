@@ -169,33 +169,26 @@ class TestGetFileExtension:
 
 class TestDisplayInvalidApiKey:
     @patch("builtins.print")
-    @patch("comet_ml.config.get_config")
-    @patch("comet_ml.utils.get_root_url")
-    def test_display_invalid_api_key_defaults(
-        self, mock_get_root_url, mock_get_config, mock_print
+    @patch("cometx.utils.get_root_url", return_value="https://comet.example.com")
+    @patch("cometx.utils.get_config", return_value="configured-secret-key")
+    def test_never_prints_the_configured_key(
+        self, mock_get_config, mock_get_root_url, mock_print
     ):
-        """Test display_invalid_api_key with default parameters"""
-        mock_get_config.return_value = "default_api_key"
-        mock_get_root_url.return_value = "default_url"
-
         display_invalid_api_key()
 
         mock_print.assert_called_once()
-        call_args = mock_print.call_args[0][0]
-        assert "Invalid Comet API Key" in call_args
-        # The function uses actual config values, so we just check the format
-        assert "for" in call_args
+        message = mock_print.call_args[0][0]
+        assert "Invalid Comet API key" in message
+        assert "https://comet.example.com" in message
+        assert "configured-secret-key" not in message
 
     @patch("builtins.print")
-    def test_display_invalid_api_key_custom(self, mock_print):
-        """Test display_invalid_api_key with custom parameters"""
-        display_invalid_api_key("custom_key", "custom_url")
+    def test_redacts_credentials_in_the_url(self, mock_print):
+        display_invalid_api_key("https://user:pass@comet.example.com")
 
-        mock_print.assert_called_once()
-        call_args = mock_print.call_args[0][0]
-        assert "Invalid Comet API Key" in call_args
-        assert "custom_key" in call_args
-        assert "custom_url" in call_args
+        message = mock_print.call_args[0][0]
+        assert "user:pass" not in message
+        assert "comet.example.com" in message
 
 
 class TestGetQueryExperiments:
