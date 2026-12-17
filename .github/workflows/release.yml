@@ -1,6 +1,6 @@
 name: Release
 
-run-name: "Release cometx (${{ inputs.bump }}${{ inputs.dry_run && ', dry run' || '' }}) by @${{ github.actor }}"
+run-name: "Release cometx (${{ inputs.bump }}) by @${{ github.actor }}"
 
 # One-click release, run by hand from the Actions tab. A person picks the bump
 # (patch, minor or major); the new version is that bump applied to the last
@@ -12,10 +12,18 @@ run-name: "Release cometx (${{ inputs.bump }}${{ inputs.dry_run && ', dry run' |
 #   3. Build the tagged commit and upload it to PyPI.
 #   4. Publish the GitHub Release with generated notes.
 #
-# The upload stays in this file: PyPI Trusted Publishing rejects uploads from a
-# reusable workflow, so this can't call publish.yml. publish.yml remains the
-# fallback: if the upload here fails after the tag was pushed, publish a GitHub
-# Release for that tag by hand.
+# Uploads use PyPI Trusted Publishing (OIDC): PyPI must list this repository,
+# this workflow file (release.yml) and the `pypi` environment as a trusted
+# publisher of cometx, alongside publish.yml. The upload stays in this file:
+# Trusted Publishing rejects uploads from a reusable workflow, so this can't
+# call publish.yml.
+#
+# Recovery: once the tag is pushed, re-running this workflow stops at "tag
+# already exists". If the upload or the GitHub Release step fails after that,
+# re-run the failed jobs, or publish a GitHub Release for the tag by hand:
+# publish.yml then uploads it.
+#
+# Runs only from main.
 on:
   workflow_dispatch:
     inputs:
@@ -24,10 +32,6 @@ on:
         type: choice
         options: [patch, minor, major]
         default: patch
-      dry_run:
-        description: "Only compute the next version (no commit, tag or upload)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -38,9 +42,12 @@ concurrency:
 
 jobs:
   resolve-version:
+    # A copy of this file on another branch must not reach the PyPI upload.
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      last: ${{ steps.compute.outputs.last }}
       version: ${{ steps.compute.outputs.version }}
     steps:
       - name: Checkout main
@@ -56,7 +63,8 @@ jobs:
           BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
-          LAST=$(git tag --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          # Only tags on main count, so a stray tag elsewhere can't block releases.
+          LAST=$(git tag --merged HEAD --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           if [ -z "$LAST" ]; then
             echo "::error title=Release::No X.Y.Z release tag found to bump from."
             exit 1
@@ -79,11 +87,11 @@ jobs:
             exit 1
           fi
           echo "Last release $LAST, $BUMP bump, next version $VERSION"
+          echo "last=$LAST" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   bump-tag:
     needs: resolve-version
-    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -95,10 +103,18 @@ jobs:
           ref: main
           persist-credentials: true # zizmor: ignore[artipacked] the push below needs the token
 
+      # main may have moved since resolve-version: never overwrite a version
+      # that changed in between.
       - name: Write the version into cometx/_version.py
         env:
+          LAST: ${{ needs.resolve-version.outputs.last }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
+          FILE_VERSION=$(python3 -c "ns = {}; exec(open('cometx/_version.py').read(), ns); print(ns['__version__'])")
+          if [ "$FILE_VERSION" != "$LAST" ]; then
+            echo "::error title=Release::cometx/_version.py changed to $FILE_VERSION on main during the release (expected $LAST). Run the release again."
+            exit 1
+          fi
           python3 - "$VERSION" <<'PY'
           import re
           import sys
@@ -126,12 +142,11 @@ jobs:
           git add cometx/_version.py
           git commit -m "Version $VERSION"
           git tag "$VERSION"
-          git push origin HEAD:main
-          git push origin "refs/tags/$VERSION"
+          # Atomic: either main and the tag both move, or neither does.
+          git push --atomic origin HEAD:main "refs/tags/$VERSION"
 
   build:
     needs: [resolve-version, bump-tag]
-    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -169,7 +184,6 @@ jobs:
 
   publish:
     needs: [resolve-version, build]
-    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -191,7 +205,6 @@ jobs:
 
   github-release:
     needs: [resolve-version, publish]
-    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
