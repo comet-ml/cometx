@@ -1,0 +1,108 @@
+name: Publish to PyPI
+
+run-name: "Publish cometx ${{ github.ref_name }} by @${{ github.actor }}"
+
+# Builds cometx and uploads it to PyPI when a GitHub Release is published by
+# hand. release.yml (one click, from the Actions tab) is the normal way to
+# release; this is the fallback, and the recovery path if release.yml's upload
+# fails after its tag was pushed. Pre-releases and tags on commits that aren't
+# on main are not uploaded.
+#
+# Uploads use PyPI Trusted Publishing (OIDC): no stored token. PyPI must list
+# this repository, this workflow file (publish.yml) and the `pypi` environment
+# as a trusted publisher of the cometx project. Trusted Publishing does not
+# accept a reusable workflow, so keep the upload in this file.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # PyPI has no pre-release flag: a GitHub pre-release would be uploaded as a
+    # normal release.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tagged commit is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error title=Not on main::Release tag $TAG points to a commit that isn't on main. Release from main."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      # The package version comes from cometx/_version.py, so a release tag that
+      # doesn't match it would publish a different version than the tag says.
+      - name: Check the tag matches cometx/_version.py
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          FILE_VERSION=$(python -c "ns = {}; exec(open('cometx/_version.py').read(), ns); print(ns['__version__'])")
+          if [ "$FILE_VERSION" != "$TAG" ]; then
+            echo "::error title=Version mismatch::Release tag $TAG does not match cometx/_version.py ($FILE_VERSION). Bump the version on main before publishing the release."
+            exit 1
+          fi
+          echo "Tag $TAG matches cometx/_version.py"
+
+      - name: Build the wheel and source archive
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist --wheel --outdir dist/ .
+
+      - name: Check the wheel installs and reports the tag's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python -m pip install dist/*.whl
+          INSTALLED=$(cd /tmp && python -c "import cometx; print(cometx.__version__)")
+          test "$INSTALLED" = "$TAG"
+
+      - name: Upload the distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/cometx/${{ github.ref_name }}/
+    permissions:
+      id-token: write # mint the OIDC token for PyPI Trusted Publishing
+    steps:
+      - name: Download the distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist/
+
+      # skip-existing: a recovery run may follow a partial upload by release.yml.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
