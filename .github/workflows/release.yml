@@ -1,0 +1,206 @@
+name: Release
+
+run-name: "Release cometx (${{ inputs.bump }}${{ inputs.dry_run && ', dry run' || '' }}) by @${{ github.actor }}"
+
+# One-click release, run by hand from the Actions tab. A person picks the bump
+# (patch, minor or major); the new version is that bump applied to the last
+# release tag, not to cometx/_version.py, which any PR can edit.
+#
+#   1. Compute the next version and check cometx/_version.py still matches the
+#      last tag and that the new tag doesn't exist yet.
+#   2. Commit the new version to main and push the tag (e.g. 3.6.15).
+#   3. Build the tagged commit and upload it to PyPI.
+#   4. Publish the GitHub Release with generated notes.
+#
+# The upload stays in this file: PyPI Trusted Publishing rejects uploads from a
+# reusable workflow, so this can't call publish.yml. publish.yml remains the
+# fallback: if the upload here fails after the tag was pushed, publish a GitHub
+# Release for that tag by hand.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version part to bump"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      dry_run:
+        description: "Only compute the next version (no commit, tag or upload)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.compute.outputs.version }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute the next version
+        id: compute
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          LAST=$(git tag --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ -z "$LAST" ]; then
+            echo "::error title=Release::No X.Y.Z release tag found to bump from."
+            exit 1
+          fi
+          FILE_VERSION=$(python3 -c "ns = {}; exec(open('cometx/_version.py').read(), ns); print(ns['__version__'])")
+          if [ "$FILE_VERSION" != "$LAST" ]; then
+            echo "::error title=Release::cometx/_version.py ($FILE_VERSION) doesn't match the last release tag ($LAST). Make them match, then retry."
+            exit 1
+          fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$LAST"
+          case "$BUMP" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+            *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
+          esac
+          VERSION="$MAJOR.$MINOR.$PATCH"
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
+            echo "::error title=Release::Tag $VERSION already exists."
+            exit 1
+          fi
+          echo "Last release $LAST, $BUMP bump, next version $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  bump-tag:
+    needs: resolve-version
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # commit the new version to main and push the tag
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: true # zizmor: ignore[artipacked] the push below needs the token
+
+      - name: Write the version into cometx/_version.py
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 - "$VERSION" <<'PY'
+          import re
+          import sys
+
+          major, minor, patch = sys.argv[1].split(".")
+          path = "cometx/_version.py"
+          text = open(path, encoding="utf-8").read()
+          new, count = re.subn(
+              r"(?m)^version_info = \(\d+, \d+, \d+\)$",
+              f"version_info = ({major}, {minor}, {patch})",
+              text,
+          )
+          if count != 1:
+              sys.exit(f"Expected one version_info line in {path}, found {count}")
+          open(path, "w", encoding="utf-8").write(new)
+          PY
+
+      - name: Commit the version and push the tag
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cometx/_version.py
+          git commit -m "Version $VERSION"
+          git tag "$VERSION"
+          git push origin HEAD:main
+          git push origin "refs/tags/$VERSION"
+
+  build:
+    needs: [resolve-version, bump-tag]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ needs.resolve-version.outputs.version }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Build the wheel and source archive
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist --wheel --outdir dist/ .
+
+      - name: Check the wheel installs and reports the release version
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python -m pip install dist/*.whl
+          INSTALLED=$(cd /tmp && python -c "import cometx; print(cometx.__version__)")
+          test "$INSTALLED" = "$VERSION"
+
+      - name: Upload the distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [resolve-version, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/cometx/${{ needs.resolve-version.outputs.version }}/
+    permissions:
+      id-token: write # mint the OIDC token for PyPI Trusted Publishing
+    steps:
+      - name: Download the distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist/
+
+      # The version was checked to be new, so an existing file on PyPI means
+      # something else uploaded it: fail rather than skip.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    needs: [resolve-version, publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      # A release created with GITHUB_TOKEN doesn't start publish.yml, so the
+      # package isn't uploaded twice.
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --generate-notes --verify-tag
