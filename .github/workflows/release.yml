@@ -56,7 +56,8 @@ jobs:
             echo "::error title=Release::$VERSION is already released. Bump cometx/_version.py in a PR first."
             exit 1
           fi
-          LAST=$(git tag --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+          # Only tags on main count, so a stray tag elsewhere can't block releases.
+          LAST=$(git tag --merged HEAD --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
           if [ -n "$LAST" ] && [ "$(printf '%s\n%s\n' "$LAST" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then
             echo "::error title=Release::$VERSION is older than the last release $LAST."
             exit 1
@@ -131,8 +132,27 @@ jobs:
     permissions:
       contents: write # create the tag and the GitHub Release
     steps:
-      - name: Tag the built commit and publish the GitHub Release
+      # Create the tag first: the API refuses a tag that already exists, so the
+      # release can't end up on a commit other than the one uploaded to PyPI
+      # (gh release create ignores --target for an existing tag).
+      - name: Tag the built commit
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA" --silent; then
+            exit 0
+          fi
+          # A re-run finds the tag this job created: accept it only on the built commit.
+          TAGGED=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq .object.sha)
+          if [ "$TAGGED" != "$GITHUB_SHA" ]; then
+            echo "::error title=Release::Tag $VERSION points at $TAGGED, not the released commit $GITHUB_SHA."
+            exit 1
+          fi
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --generate-notes --verify-tag
