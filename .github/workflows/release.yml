@@ -1,37 +1,24 @@
 name: Release
 
-run-name: "Release cometx (${{ inputs.bump }}) by @${{ github.actor }}"
+run-name: "Release cometx from main by @${{ github.actor }}"
 
-# One-click release, run by hand from the Actions tab. A person picks the bump
-# (patch, minor or major); the new version is that bump applied to the last
-# release tag, not to cometx/_version.py, which any PR can edit.
+# Releases the version in cometx/_version.py, run by hand from the Actions tab.
+# Bump the version in a normal PR first; this workflow writes nothing to main.
 #
-#   1. Compute the next version and check cometx/_version.py still matches the
-#      last tag and that the new tag doesn't exist yet.
-#   2. Commit the new version to main and push the tag (e.g. 3.6.15).
-#   3. Build the tagged commit and upload it to PyPI.
-#   4. Publish the GitHub Release with generated notes.
+#   1. Read the version from main and check it is newer than the last release
+#      tag and that its tag doesn't exist yet.
+#   2. Build that commit with hash-pinned tools and upload it to PyPI.
+#   3. Create the tag and the GitHub Release (generated notes) on that commit.
 #
 # Uploads use PyPI Trusted Publishing (OIDC): PyPI must list this repository,
 # this workflow file (release.yml) and the `pypi` environment as a trusted
-# publisher of cometx, alongside publish.yml. The upload stays in this file:
-# Trusted Publishing rejects uploads from a reusable workflow, so this can't
-# call publish.yml.
+# publisher of cometx. The `pypi` environment is the gate: it must exist before
+# the first run, with required reviewers and deployments from main only.
 #
-# Recovery: once the tag is pushed, re-running this workflow stops at "tag
-# already exists". If the upload or the GitHub Release step fails after that,
-# re-run the failed jobs, or publish a GitHub Release for the tag by hand:
-# publish.yml then uploads it.
-#
-# Runs only from main.
+# Recovery: the tag is created only after PyPI accepts the upload, so if a job
+# fails, re-run the failed jobs.
 on:
   workflow_dispatch:
-    inputs:
-      bump:
-        description: "Version part to bump"
-        type: choice
-        options: [patch, minor, major]
-        default: patch
 
 permissions:
   contents: read
@@ -42,118 +29,49 @@ concurrency:
 
 jobs:
   resolve-version:
-    # A copy of this file on another branch must not reach the PyPI upload.
+    # Fails fast when started from another branch; the `pypi` environment's
+    # main-only rule is what actually stops a branch copy of this file.
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      last: ${{ steps.compute.outputs.last }}
-      version: ${{ steps.compute.outputs.version }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Compute the next version
-        id: compute
-        env:
-          BUMP: ${{ inputs.bump }}
+      - name: Check the version is new
+        id: check
         run: |
           set -euo pipefail
-          # Only tags on main count, so a stray tag elsewhere can't block releases.
-          LAST=$(git tag --merged HEAD --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          if [ -z "$LAST" ]; then
-            echo "::error title=Release::No X.Y.Z release tag found to bump from."
+          VERSION=$(python3 -c "ns = {}; exec(open('cometx/_version.py').read(), ns); print(ns['__version__'])")
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=Release::cometx/_version.py has '$VERSION', expected X.Y.Z."
             exit 1
           fi
-          FILE_VERSION=$(python3 -c "ns = {}; exec(open('cometx/_version.py').read(), ns); print(ns['__version__'])")
-          if [ "$FILE_VERSION" != "$LAST" ]; then
-            echo "::error title=Release::cometx/_version.py ($FILE_VERSION) doesn't match the last release tag ($LAST). Make them match, then retry."
-            exit 1
-          fi
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$LAST"
-          case "$BUMP" in
-            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-            patch) PATCH=$((PATCH + 1)) ;;
-            *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
-          esac
-          VERSION="$MAJOR.$MINOR.$PATCH"
           if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
-            echo "::error title=Release::Tag $VERSION already exists."
+            echo "::error title=Release::$VERSION is already released. Bump cometx/_version.py in a PR first."
             exit 1
           fi
-          echo "Last release $LAST, $BUMP bump, next version $VERSION"
-          echo "last=$LAST" >> "$GITHUB_OUTPUT"
+          LAST=$(git tag --list '[0-9]*.[0-9]*.[0-9]*' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+          if [ -n "$LAST" ] && [ "$(printf '%s\n%s\n' "$LAST" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then
+            echo "::error title=Release::$VERSION is older than the last release $LAST."
+            exit 1
+          fi
+          echo "Releasing $VERSION (last release ${LAST:-none}) from $GITHUB_SHA"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-  bump-tag:
+  build:
     needs: resolve-version
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write # commit the new version to main and push the tag
+    timeout-minutes: 10
     steps:
       - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
-          persist-credentials: true # zizmor: ignore[artipacked] the push below needs the token
-
-      # main may have moved since resolve-version: never overwrite a version
-      # that changed in between.
-      - name: Write the version into cometx/_version.py
-        env:
-          LAST: ${{ needs.resolve-version.outputs.last }}
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          FILE_VERSION=$(python3 -c "ns = {}; exec(open('cometx/_version.py').read(), ns); print(ns['__version__'])")
-          if [ "$FILE_VERSION" != "$LAST" ]; then
-            echo "::error title=Release::cometx/_version.py changed to $FILE_VERSION on main during the release (expected $LAST). Run the release again."
-            exit 1
-          fi
-          python3 - "$VERSION" <<'PY'
-          import re
-          import sys
-
-          major, minor, patch = sys.argv[1].split(".")
-          path = "cometx/_version.py"
-          text = open(path, encoding="utf-8").read()
-          new, count = re.subn(
-              r"(?m)^version_info = \(\d+, \d+, \d+\)$",
-              f"version_info = ({major}, {minor}, {patch})",
-              text,
-          )
-          if count != 1:
-              sys.exit(f"Expected one version_info line in {path}, found {count}")
-          open(path, "w", encoding="utf-8").write(new)
-          PY
-
-      - name: Commit the version and push the tag
-        env:
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add cometx/_version.py
-          git commit -m "Version $VERSION"
-          git tag "$VERSION"
-          # Atomic: either main and the tag both move, or neither does.
-          git push --atomic origin HEAD:main "refs/tags/$VERSION"
-
-  build:
-    needs: [resolve-version, bump-tag]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout the release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: refs/tags/${{ needs.resolve-version.outputs.version }}
           persist-credentials: false
 
       - name: Set up Python
@@ -161,18 +79,21 @@ jobs:
         with:
           python-version: '3.12'
 
+      # --no-isolation: build with the pinned setuptools, not whatever is latest.
       - name: Build the wheel and source archive
         run: |
-          python -m pip install --upgrade pip build
-          python -m build --sdist --wheel --outdir dist/ .
+          python -m pip install --require-hashes -r .github/requirements-release.txt
+          python -m build --no-isolation --sdist --wheel --outdir dist/ .
 
-      - name: Check the wheel installs and reports the release version
+      - name: Check the distributions carry the release version
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          python -m pip install dist/*.whl
-          INSTALLED=$(cd /tmp && python -c "import cometx; print(cometx.__version__)")
-          test "$INSTALLED" = "$VERSION"
+          set -euo pipefail
+          ls dist/
+          test -f "dist/cometx-$VERSION-py3-none-any.whl"
+          test -f "dist/cometx-$VERSION.tar.gz"
+          test "$(find dist -type f | wc -l)" -eq 2
 
       - name: Upload the distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -208,12 +129,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write # create the GitHub Release
+      contents: write # create the tag and the GitHub Release
     steps:
-      # A release created with GITHUB_TOKEN doesn't start publish.yml, so the
-      # package isn't uploaded twice.
-      - name: Publish the GitHub Release
+      - name: Tag the built commit and publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --generate-notes --verify-tag
+        run: gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
