@@ -145,7 +145,11 @@ jobs:
             exit 0
           fi
           # A re-run finds the tag this job created: accept it only on the built commit.
-          TAGGED=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq .object.sha)
+          read -r TYPE TAGGED < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq '.object.type + " " + .object.sha')
+          if [ "$TYPE" = "tag" ]; then
+            # Annotated tag: compare the commit it points at, not the tag object.
+            TAGGED=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAGGED" --jq .object.sha)
+          fi
           if [ "$TAGGED" != "$GITHUB_SHA" ]; then
             echo "::error title=Release::Tag $VERSION points at $TAGGED, not the released commit $GITHUB_SHA."
             exit 1
