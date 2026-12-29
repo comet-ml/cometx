@@ -926,7 +926,7 @@ class CopyManager:
             # Next, check if the project_dst exists:
             if temp_project_dst not in projects:
                 project_metadata_path = self._get_path(
-                    workspace_src, project_src, "project_metadata.json"
+                    workspace_src, folder_project, "project_metadata.json"
                 )
                 if os.path.exists(project_metadata_path):
                     with open(project_metadata_path) as fp:
@@ -1014,9 +1014,8 @@ class CopyManager:
     def get_experiment_folders(self, workspace_src, project_src, experiment_src):
         full_path = self._get_path(workspace_src, project_src, experiment_src)
         for path in glob.iglob(full_path):
-            if any(
-                [path.endswith("~"), path.endswith(".json"), path.endswith(".jsonl")]
-            ):
+            # Project-level files, like project_notes.md, are not experiments
+            if path.endswith("~") or not os.path.isdir(path):
                 continue
             else:
                 yield path
