@@ -1266,15 +1266,19 @@ class DownloadManager:
                 path = os.path.join(assets_path, asset_type)
             filename = sanitize_filename(asset.get("diskFileName", asset["fileName"]))
             file_path = os.path.join(path, filename)
-            if file_path not in filenames and self._should_write(file_path):
+            if not self._should_write(file_path):
+                continue
+
+            if file_path not in filenames:
                 filenames.add(file_path)
                 self.summary["assets"] += 1
                 path, filename = os.path.split(file_path)
                 os.makedirs(path, exist_ok=True)
 
             if asset["remote"]:
+                # Bind the name now; the task may run after the loop has moved on
                 self.submit_task_direct(
-                    lambda: self.download_asset(experiment, asset["fileName"])
+                    lambda name=asset["fileName"]: self.download_asset(experiment, name)
                 )
             else:
                 self.submit_task(
