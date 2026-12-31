@@ -100,7 +100,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from ..api import API
-from ..framework.comet.download_manager import sanitize_filename
+from ..framework.comet.download_manager import get_asset_path
 from ..utils import remove_extra_slashes
 from .copy_utils import upload_single_offline_experiment
 from .migrate_users import _create_workspace
@@ -555,6 +555,7 @@ class CopyManager:
             quiet=debug, max_workers=self.max_concurrent_uploads
         )  # Show UI by default, hide when debug=True
         self.missing_files_count = 0
+        self.refused_files_count = 0
 
         # Register signal handler for cursor reset on interruption
         if not debug:  # Only register signal handler when not in debug mode
@@ -1083,10 +1084,15 @@ class CopyManager:
         # copy experiment_folder stuff to experiment
         # copy all resources to existing or new experiment
         self.missing_files_count = 0
+        self.refused_files_count = 0
         self.log_all(experiment, experiment_folder)
         if self.missing_files_count > 0:
             print(
                 f"WARNING: {self.missing_files_count} asset file(s) were missing and could not be copied"
+            )
+        if self.refused_files_count > 0:
+            print(
+                f"WARNING: {self.refused_files_count} asset(s) were refused and not copied; see above"
             )
         experiment.end()
 
@@ -1241,8 +1247,15 @@ class CopyManager:
         old_asset_id = asset_data.get("assetId")
         if asset_type in self.ignore:
             return
-        sanitized_filename = sanitize_filename(disk_filename)
-        filename = os.path.join(path, asset_type, sanitized_filename)
+        try:
+            filename = get_asset_path(path, asset_type, disk_filename)
+        except ValueError:
+            self.refused_files_count += 1
+            with experiment.context_manager("ignore"):
+                print(
+                    f"WARNING: Refused to copy asset {disk_filename!r} of type {asset_type!r}: it does not point to a file inside the experiment's assets folder"
+                )
+            return
 
         if not os.path.isfile(filename):
             self.missing_files_count += 1

@@ -47,7 +47,7 @@ setup_args = dict(
     long_description_content_type="text/markdown",
     install_requires=[
         "pillow>=11.1.0",
-        "comet_ml>=3.49.1",
+        "comet_ml>=3.59.1",
         "reportlab",
         "rich>=13.0.0",
         "six",

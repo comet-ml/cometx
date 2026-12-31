@@ -2,7 +2,7 @@ anyio>=3.0.0
 aresponses>=2.0.0
 boto3
 # Core dependencies
-comet_ml>=3.49.1
+comet_ml>=3.59.1
 
 # Development dependencies
 coverage>=7.0.0
