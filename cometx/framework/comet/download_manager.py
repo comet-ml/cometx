@@ -33,6 +33,7 @@ except ImportError:
 from comet_ml.api import APIExperiment
 from comet_ml.artifacts.artifact_getter import get_artifact
 from comet_ml.config import get_config
+from comet_ml.file_utils import safe_join_download_path
 from comet_ml.summary import Summary
 
 from ..._version import __version__
@@ -89,14 +90,29 @@ def is_same(name1: Any, name2: Any) -> bool:
 def sanitize_filename(filename):
     # type: (str) -> str
     """
-    Sanitize filenames so that it can't cause any security
-    problems (like overwriting system files).
+    Turn an asset name into the relative path used on disk.
+
+    This does not make the name safe to use: join it with get_asset_path().
     """
-    filename = "/" + filename
-    filename = filename.replace("/../", "/").replace(":", "-")
-    while filename.startswith("/"):
-        filename = filename[1:]
-    return filename
+    return filename.replace(":", "-").lstrip("/")
+
+
+def get_asset_path(assets_path, asset_type, filename):
+    # type: (str, Optional[str], str) -> str
+    """
+    Get the path of an asset on disk, refusing a type or name that could put
+    it outside of the folder it belongs to.
+
+    Args:
+        assets_path: (str) the folder that contains all of the assets
+        asset_type: (str, optional) the asset's subfolder; None if flat
+        filename: (str) the name of the asset
+
+    Raises ValueError if the type or name is refused.
+    """
+    if asset_type is not None:
+        assets_path = safe_join_download_path(assets_path, asset_type)
+    return safe_join_download_path(assets_path, sanitize_filename(filename))
 
 
 def clean_comet_path(path):
@@ -180,6 +196,8 @@ class DownloadManager:
         )
         self.api = API(api_key)
         self.config = get_config()
+        self.refused_assets_count = 0
+        self._refused_experiment_names = set()
 
     def list(
         self,
@@ -280,6 +298,8 @@ class DownloadManager:
         self.summary["artifacts"] = 0
         self.summary["model-registry"] = 0
         self.summary["panels"] = 0
+        self.refused_assets_count = 0
+        self._refused_experiment_names = set()
 
         comet_path = clean_comet_path(comet_path)
         args = comet_path.split("/") if comet_path is not None else []
@@ -409,6 +429,10 @@ class DownloadManager:
                 return
         if any(self.summary.values()):
             self.display_summary()
+        if self.refused_assets_count > 0:
+            print(
+                f"WARNING: {self.refused_assets_count} asset(s) were refused and not downloaded; see above"
+            )
 
     def display_summary(self):
         # type: () -> None
@@ -656,6 +680,27 @@ class DownloadManager:
                 )
             )
 
+    def get_project_path(self, workspace, project_name):
+        # type: (str, str) -> str
+        """
+        Return the folder of a project.
+
+        Args:
+            workspace: (str) name of workspace
+            project_name: (str) name of project
+
+        Raises ValueError if the project name could put the folder outside of
+        the workspace's folder.
+        """
+        try:
+            return safe_join_download_path(
+                os.path.join(self.root, workspace), project_name
+            )
+        except ValueError:
+            raise ValueError(
+                f"project name {project_name!r} can't be used as a folder name"
+            ) from None
+
     def get_experiment_path(self, experiment: APIExperiment, *subdirs) -> str:
         # type: (str, List[str]) -> str
         """
@@ -665,15 +710,39 @@ class DownloadManager:
             experiment: (APIExperiment) the experiment
             subdirs: (strings, optional) additional folders
         """
-        if self.use_name:
-            name = experiment.name or experiment.key
-        else:
-            name = experiment.key
+        project_path = self.get_project_path(
+            experiment.workspace, experiment.project_name
+        )
+        path = os.path.join(project_path, experiment.key)
+        if self.use_name and experiment.name:
+            try:
+                path = safe_join_download_path(project_path, experiment.name)
+            except ValueError:
+                if experiment.key not in self._refused_experiment_names:
+                    self._refused_experiment_names.add(experiment.key)
+                    print(
+                        f"WARNING: experiment name {experiment.name!r} can't be used as a folder name; using {experiment.key} instead"
+                    )
 
-        workspace = experiment.workspace
-        project_name = experiment.project_name
+        return os.path.join(path, *subdirs)
 
-        return os.path.join(self.root, workspace, project_name, name, *subdirs)
+    def _get_asset_path(self, assets_path, asset, filename):
+        # type: (str, dict, str) -> Optional[str]
+        """
+        Return the path to download an asset to, or None (after telling the
+        user) if its name or type is refused.
+        """
+        asset_type = asset["type"] if asset["type"] else "asset"
+        try:
+            return get_asset_path(
+                assets_path, None if self.flat else asset_type, filename
+            )
+        except ValueError:
+            self.refused_assets_count += 1
+            print(
+                f"WARNING: Refused to download asset {filename!r} of type {asset_type!r}: it does not point to a file inside the download folder"
+            )
+            return None
 
     def _should_write(self, filepath):
         if self.filename:
@@ -1259,13 +1328,11 @@ class DownloadManager:
 
         filenames = set([])
         for asset in assets:
-            asset_type = asset["type"] if asset["type"] else "asset"
-            if self.flat:
-                path = assets_path
-            else:
-                path = os.path.join(assets_path, asset_type)
-            filename = sanitize_filename(asset.get("diskFileName", asset["fileName"]))
-            file_path = os.path.join(path, filename)
+            file_path = self._get_asset_path(
+                assets_path, asset, asset.get("diskFileName", asset["fileName"])
+            )
+            if file_path is None:
+                continue
             if file_path not in filenames and self._should_write(file_path):
                 filenames.add(file_path)
                 self.summary["assets"] += 1
@@ -1297,15 +1364,12 @@ class DownloadManager:
 
         assets = experiment.get_asset_list()
         for asset in assets:
-            asset_type = asset["type"] if asset["type"] else "asset"
-            if self.flat:
-                path = assets_path
-            else:
-                path = os.path.join(assets_path, asset_type)
-            filename = sanitize_filename(asset["fileName"])
-
-            if filename == asset_filename:
-                file_path = os.path.join(path, filename)
+            if sanitize_filename(asset["fileName"]) == sanitize_filename(
+                asset_filename
+            ):
+                file_path = self._get_asset_path(assets_path, asset, asset["fileName"])
+                if file_path is None:
+                    continue
                 # Don't download a filename more than once:
                 if self._should_write(file_path):
                     self.summary["assets"] += 1
@@ -1375,7 +1439,7 @@ class DownloadManager:
         """
         self.verify_workspace(workspace)
 
-        path = os.path.join(self.root, workspace, project_name)
+        path = self.get_project_path(workspace, project_name)
 
         project_metadata = self.api.get_project(workspace, project_name)
         if project_metadata:
@@ -1453,6 +1517,11 @@ class DownloadManager:
             projects = ProgressBar(projects, "Downloading projects")
 
         for project_name in projects:
+            try:
+                self.get_project_path(workspace, project_name)
+            except ValueError as exc:
+                print(f"WARNING: Skipping project: {exc}")
+                continue
             self.download_project(
                 workspace,
                 project_name,
