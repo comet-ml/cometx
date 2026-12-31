@@ -482,16 +482,17 @@ def redact_url_userinfo(value):
     carrying credentials (`https://user:pass@comet.internal`). Those must never
     reach the terminal or a log, so run every URL through this before printing
     it or embedding it in an error message. Accepts free text as well as a bare
-    URL, since SDK/HTTP exceptions routinely quote the request URL.
+    URL, since SDK/HTTP exceptions routinely quote the request URL. Anything
+    but None is converted to a string, so an exception is redacted too.
 
     The URL actually requested is left intact -- stripping userinfo there would
     break a deployment relying on it for proxy/basic auth, and the credentials
     are bound for that host either way.
     """
-    if not isinstance(value, str) or "@" not in value:
-        return value
+    if value is None:
+        return None
     return _BARE_USERINFO_RE.sub(
-        "***@", _SCHEME_USERINFO_RE.sub(lambda m: m.group("scheme") + "***@", value)
+        "***@", _SCHEME_USERINFO_RE.sub(r"\g<scheme>***@", str(value))
     )
 
 

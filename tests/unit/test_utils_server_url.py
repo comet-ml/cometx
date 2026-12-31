@@ -44,8 +44,13 @@ def test_redact_url_userinfo(raw, expected):
     assert redact_url_userinfo(raw) == expected
 
 
-def test_redact_url_userinfo_passes_non_strings_through():
+def test_redact_url_userinfo_passes_none_through():
     assert redact_url_userinfo(None) is None
+
+
+def test_redact_url_userinfo_redacts_non_strings():
+    error = ValueError("failed: https://admin:s3cr3t@comet.internal/api")
+    assert redact_url_userinfo(error) == "failed: https://***@comet.internal/api"
 
 
 def test_validation_error_redacts_credentials():

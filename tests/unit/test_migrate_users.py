@@ -353,3 +353,58 @@ class TestNoCredentialsInOutput:
         for secret in (self.SECRET, self.USERINFO):
             assert secret not in printed
             assert secret not in saved
+
+    @pytest.mark.parametrize("body_type", ["json", "nested json", "text"])
+    def test_error_body_that_echoes_the_request_is_redacted(
+        self, tmp_path, capsys, body_type
+    ):
+        dest_key = _make_new_style_key(
+            f"https://{self.USERINFO}@dest.example.com"
+        ).replace("abc123", self.SECRET)
+        failures_file = tmp_path / "failures.json"
+        args = argparse.Namespace(
+            api_key=dest_key,
+            url=None,
+            source_api_key=None,
+            source_url=None,
+            chargeback_report="report.json",
+            create_workspaces=False,
+            dry_run=False,
+            failures_output=str(failures_file),
+        )
+        report = {
+            "workspaces": [
+                {
+                    "name": "ws1",
+                    "members": [{"email": "alice@example.com", "userName": "alice"}],
+                }
+            ]
+        }
+
+        def echo(url, headers, **kwargs):
+            text = f"forbidden: {url} Authorization: {headers['Authorization']}"
+            response = MagicMock(status_code=403, text=text)
+            if body_type == "json":
+                response.json.return_value = {"msg": text, "code": 7}
+            elif body_type == "nested json":
+                response.json.return_value = {"errors": [{"msg": text}], "code": 7}
+            else:
+                response.json.side_effect = ValueError("not JSON")
+            return response
+
+        with patch(
+            "cometx.cli.migrate_users._load_chargeback_report", return_value=report
+        ), patch("cometx.cli.migrate_users.requests.post", side_effect=echo):
+            migrate_users(args)
+
+        printed = capsys.readouterr().out
+        saved = failures_file.read_text()
+        lines = printed.splitlines()
+        assert "  [FAIL] 'alice@example.com' -> 'ws1' — 403: Forbidden" in lines
+        assert "forbidden: https://***@dest.example.com/api" in saved
+        assert "Authorization: ***" in saved
+        for output in (printed, saved):
+            for secret in (dest_key, self.SECRET, self.USERINFO):
+                assert secret not in output
+        if body_type != "text":
+            assert json.loads(saved)[0]["error"]["code"] == 7
