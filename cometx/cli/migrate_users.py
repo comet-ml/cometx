@@ -27,6 +27,7 @@ $ cometx migrate-users --api-key DEST_KEY --chargeback-report /path/to/report.js
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import sys
@@ -216,6 +217,24 @@ def _create_workspace(dest_url, headers, workspace_name):
     resp.raise_for_status()
 
 
+def _redact_error(value, api_key):
+    """Hide the API key and URL credentials in a server's error body.
+
+    A server or proxy may echo the request. Keeps the shape of a JSON body.
+    """
+    if isinstance(value, dict):
+        return {key: _redact_error(item, api_key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_error(item, api_key) for item in value]
+    if not isinstance(value, str):
+        return value
+    # The part before "*" is the secret; the rest encodes the server URL
+    for secret in (api_key, api_key.split("*", 1)[0]):
+        if secret:
+            value = value.replace(secret, "***")
+    return redact_url_userinfo(value)
+
+
 def _add_member(url, headers, email, workspace_name):
     """Attempt to add a single member. Returns (status, error_info_or_None)."""
     payload = {
@@ -245,9 +264,12 @@ def _add_member(url, headers, email, workspace_name):
         if is_already_member:
             return "already_member", None
 
+        # Only the reason is printed: the body is the server's own text, and
+        # goes to the failures file.
         return "failed", {
             "status": response.status_code,
-            "error": error_msg,
+            "reason": http.client.responses.get(response.status_code, "HTTP error"),
+            "error": _redact_error(error_msg, headers.get("Authorization", "")),
         }
 
     except requests.exceptions.RequestException as e:
@@ -256,6 +278,7 @@ def _add_member(url, headers, email, workspace_name):
         # goes to the failures file for troubleshooting.
         return "failed", {
             "status": "exception",
+            "reason": type(e).__name__,
             "error": type(e).__name__,
             "detail": redact_url_userinfo(str(e)),
         }
@@ -406,7 +429,7 @@ def migrate_users(parsed_args):
             else:
                 print(
                     f"  [FAIL] '{email}' -> '{ws_name}' "
-                    f"— {error_info['status']}: {error_info['error']}"
+                    f"— {error_info['status']}: {error_info['reason']}"
                 )
                 ws_failed += 1
                 total_failed += 1
